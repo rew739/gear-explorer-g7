@@ -2410,6 +2410,21 @@ function renderReportModal(R, byI, byV, Ncap){
   }
   o += '</ol>';
   sheet.innerHTML = o;
+  r8FitMath(sheet);
+}
+
+/* ย่อสมการที่ยาวเกินความกว้างกระดาษให้พอดี (กันบรรทัดแทนค่าล้นขอบขวา) */
+function r8FitMath(sheet){
+  sheet.querySelectorAll('.calc math, .eq math').forEach(m => {
+    m.style.fontSize = '';
+    const box = m.parentElement;
+    const num = box.querySelector('.n');
+    const avail = 597 - (num ? 60 : 0);   // 597 px = 158 mm ความกว้างเนื้อหา A4 (ไม่ขึ้นกับขนาดหน้าต่าง), 60 px = ช่องเลขสมการ
+    m.style.display = 'inline-block';           // วัดความกว้างจริงของสมการ (ไม่ยืดเต็มบรรทัด)
+    const w = m.getBoundingClientRect().width;
+    m.style.display = '';
+    if (avail > 0 && w > avail) m.style.fontSize = (0.92 * avail / w * 0.97).toFixed(3) + 'em';
+  });
 }
 
 /* ===================== SLIDER TRACK FEASIBLE ZONES ===================== */
