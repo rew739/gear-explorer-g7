@@ -286,6 +286,7 @@
   }
   .r-zone{position:absolute; top:0; bottom:0; border-radius:9999px}
   .r-zone.ok{background:#34c759}
+  .r-zone.droop{background:#f59e0b}
   .r-zone.bad{background:rgba(255,59,48,.45)}
   .r-zone.lock{background:rgba(255,59,48,.24)}
   .r-zone.idle{background:#d2d2d7}
@@ -440,12 +441,14 @@
     background:#e5e5ea; border-radius:9999px; overflow:hidden;
   }
   .gauge-ok{position:absolute; top:0; bottom:0; background:var(--ok-bar); border-radius:9999px}
+  .gauge-droop{position:absolute; top:0; bottom:0; background:#f59e0b; border-radius:0 9999px 9999px 0}
   .gauge-vlim{position:absolute; top:1px; height:10px; width:1.5px; background:var(--bad-bar)}
   .gauge-dot{
     position:absolute; top:1px; width:10px; height:10px; margin-left:-5px;
     border-radius:50%; background:var(--ink); border:2px solid #ffffff;
     box-shadow:0 0 0 1px rgba(0,0,0,.18); transition:left .06s linear;
   }
+  .gauge-dot.droop{background:#d97706}
   .gauge-dot.out{background:var(--bad-bar)}
 
   /* ================= ROW 3: ALTERNATING DARK PRODUCT TILE (3D) + WHITE CHART TILE (2D) ================= */
@@ -1373,6 +1376,7 @@ function Tgov(N, Ncap){
   return Te * ((Ncap - N) / (Ncap - nFull));
 }
 function PengAt(N){ return Teng(N) * (2 * Math.PI * N / 60); }
+function PgovAt(N, Ncap){ return Tgov(N, Ncap) * (2 * Math.PI * N / 60); }
 function FreqAt(v_ms, thDeg){
   const th = thDeg * Math.PI / 180, mg = C.m * C.g;
   const Fslope = mg * Math.sin(th);
@@ -1491,6 +1495,8 @@ function solveByRatio(i, thDeg, Ncap){
   }
 
   let { nLo, nHi, r2 } = W;
+  const nWotHi = nHi;
+  const vWotMax = 3.6 * k * nWotHi / i;
   const limitedBy = (r2 < Ncap - 0.5) ? 'torque' : 'rpm';
   // Apply All-Speed Governor Droop when speed is governed by Ncap (mechanical spring equilibrium)
   const d = (C.droop || 0) / 100;
@@ -1499,7 +1505,14 @@ function solveByRatio(i, thDeg, Ncap){
   if (d > 0 && nHi > nFullLoad){
     const fReqAtHi = FreqAt(k * nHi / i, thDeg).total;
     if (Tgov(nHi, Ncap) * alpha < fReqAtHi){
-      let lo = Math.max(nLo, nFullLoad), hi = nHi;
+      const loInit = Math.max(nLo, nFullLoad);
+      if (Tgov(loInit, Ncap) * alpha < FreqAt(k * loInit / i, thDeg).total){
+        // Even at clutch engagement nLo, Governor droop already throttled below resistance
+        const iMinClimb = iMinClimbAt(i, thDeg, Ncap);
+        const deficit = Math.max(1, FreqAt(k * loInit / i, thDeg).total - Tgov(loInit, Ncap) * alpha);
+        return { feasible:false, reason:'gov_droop_below_load', ...common, deficit, iMinClimb, nWotHi, vWotMax, nFullLoad };
+      }
+      let lo = loInit, hi = nHi;
       for (let it = 0; it < 30; it++){
         const mid = (lo + hi) / 2;
         if (Tgov(mid, Ncap) * alpha >= FreqAt(k * mid / i, thDeg).total) lo = mid; else hi = mid;
@@ -1515,7 +1528,7 @@ function solveByRatio(i, thDeg, Ncap){
 
   return {
     feasible: true,
-    vMin, vMax, nLo, nHi, nFullLoad, govDrooped, limitedBy, spareAtMax, vTorqueCeiling,
+    vMin, vMax, nLo, nHi, nWotHi, vWotMax, nFullLoad, govDrooped, limitedBy, spareAtMax, vTorqueCeiling,
     ...common
   };
 }
@@ -1526,7 +1539,7 @@ function solveBySpeed(v_kmh, thDeg, Ncap){
 
   if (v_kmh < 0.25){
     const F0 = FreqAt(0, thDeg).total;
-    const Tcl = Teng(C.ncl);
+    const Tcl = Tgov(C.ncl, Ncap);
     const iMinStart = Tcl > 0 ? F0 * C.r / (Tcl * C.eta) : Infinity;
     return {
       mode: 'start', feasible: isFinite(iMinStart),
@@ -1543,12 +1556,16 @@ function solveBySpeed(v_kmh, thDeg, Ncap){
     return { mode:'drive', feasible:false, reason:'limit_below_clutch', Preq, PmaxWheel:0, iMinClutch, iMaxRpm };
   }
 
+  // Evaluate governed wheel power PgovAt(n, Ncap) (consistent with solveByRatio's Governor Droop!)
   const steps = 200;
   let PmaxWheel = -1, NofPmax = C.ncl;
+  let PmaxNoDroop = -1, NofPmaxND = C.ncl;
   for (let j = 0; j <= steps; j++){
     const n = C.ncl + (Ncap - C.ncl) * (j / steps);
-    const pw = C.eta * PengAt(n);
+    const pw = C.eta * PgovAt(n, Ncap);
     if (pw > PmaxWheel){ PmaxWheel = pw; NofPmax = n; }
+    const pwND = C.eta * PengAt(n);
+    if (pwND > PmaxNoDroop){ PmaxNoDroop = pwND; NofPmaxND = n; }
   }
 
   let lo = 0, hi = 40;
@@ -1567,33 +1584,47 @@ function solveBySpeed(v_kmh, thDeg, Ncap){
   }
 
   let nLo = C.ncl;
-  if (C.eta * PengAt(C.ncl) < Preq){
+  if (C.eta * PgovAt(C.ncl, Ncap) < Preq){
     let a = C.ncl, b = NofPmax;
     for (let it = 0; it < 32; it++){
       const m = (a + b) / 2;
-      if (C.eta * PengAt(m) >= Preq) b = m; else a = m;
+      if (C.eta * PgovAt(m, Ncap) >= Preq) b = m; else a = m;
     }
     nLo = b;
   }
 
   let nHi = Ncap;
-  if (C.eta * PengAt(Ncap) < Preq){
+  if (C.eta * PgovAt(Ncap, Ncap) < Preq){
     let a = NofPmax, b = Ncap;
     for (let it = 0; it < 32; it++){
       const m = (a + b) / 2;
-      if (C.eta * PengAt(m) >= Preq) a = m; else b = m;
+      if (C.eta * PgovAt(m, Ncap) >= Preq) a = m; else b = m;
     }
     nHi = a;
   }
 
+  // Also compute un-drooped upper bound for visual yellow Governor Droop band
+  let nHiND = Ncap;
+  if (Preq <= PmaxNoDroop + 1e-6 && C.eta * PengAt(Ncap) < Preq){
+    let a = NofPmaxND, b = Ncap;
+    for (let it = 0; it < 32; it++){
+      const m = (a + b) / 2;
+      if (C.eta * PengAt(m) >= Preq) a = m; else b = m;
+    }
+    nHiND = a;
+  }
+
   const iMin = k * nLo / v;
   const iMax = k * nHi / v;
+  const iMaxNoDroop = k * nHiND / v;
+  const d = (C.droop || 0) / 100;
+  const govDrooped = d > 0 && nHiND - nHi > 1;
   const iMinReason = (nLo > C.ncl + 1) ? 'torque' : 'clutch';
-  const iMaxReason = (nHi < Ncap - 1) ? 'torque_dropoff' : 'rpm';
+  const iMaxReason = govDrooped ? 'gov_droop' : ((nHi < Ncap - 1) ? 'torque_dropoff' : 'rpm');
 
   return {
     mode:'drive', feasible:true,
-    iMin, iMax, nLo, nHi, iMinReason, iMaxReason,
+    iMin, iMax, iMaxNoDroop, nLo, nHi, nHiND, govDrooped, iMinReason, iMaxReason,
     iMinClutch, iMaxRpm, Preq, PmaxWheel, vMaxAnyGear
   };
 }
@@ -1631,22 +1662,38 @@ function startDrag(){ base = calc(s); clampNotice = { i:'', N:'', v:'' }; }
 });
 const lockMode = () => s.vLock ? 'v' : 'N';
 
+function lockedIFloor(){
+  if (!s.rpmLock || !s.vLock) return 0;
+  const vmsLim = s.vLockVal / 3.6;
+  if (vmsLim <= 1e-6) return 0;
+  return Math.min(100, Math.ceil((kVel() * s.rpmLimit / vmsLim) * 100 - 1e-9) / 100);
+}
+
 function enforceRpmLock(source){
+  // When BOTH RPM ceiling (N ≤ rpmLimit) AND Speed ceiling (v ≤ vLockVal) are locked,
+  // prevent gear ratio i from dropping below iFloor = k·N_limit / v_lock so N_limit never pushes v > v_lock!
+  const iFloor = lockedIFloor();
+  if (iFloor > 0 && !s.iLock && s.i < iFloor - 1e-6){
+    s.i = iFloor;
+    syncRatioSliderBounds(s.i);
+    clampNotice.i = `ล็อค N≤${f(s.rpmLimit,0)} + v≤${f(s.vLockVal,1)} → ห้าม i < ${f(iFloor,2)}`;
+  }
+
   // Enforce BOTH RPM ceiling (s.rpmLock) AND Speed ceiling (s.vLock) simultaneously!
   if (s.rpmLock && s.N > s.rpmLimit){
     s.N = s.rpmLimit;
     const vmaxNow = 3.6 * kVel() * s.rpmLimit / s.i;
     if (source === 'N') clampNotice.N = `ติดล็อครอบ ${f(s.rpmLimit,0)} rpm`;
     if (source === 'v') clampNotice.v = `ติดล็อครอบ ${f(s.rpmLimit,0)} → สูงสุด ${f(vmaxNow,1)} km/h`;
-    if (source === 'i') clampNotice.i = `ติดล็อครอบ ${f(s.rpmLimit,0)} → v เหลือ ${f(vmaxNow,1)} km/h`;
+    if (source === 'i' && !clampNotice.i) clampNotice.i = `ติดล็อครอบ ${f(s.rpmLimit,0)} → v เหลือ ${f(vmaxNow,1)} km/h`;
   }
   if (s.vLock){
     const curVk = vms(s) * 3.6;
     if (curVk > s.vLockVal + 1e-4){
-      s.N = (s.vLockVal / 3.6) * s.i / kVel();
+      s.N = Math.min(s.rpmLock ? s.rpmLimit : Infinity, (s.vLockVal / 3.6) * s.i / kVel());
       if (source === 'N') clampNotice.N = `ติดล็อคความเร็ว ${f(s.vLockVal,1)} km/h`;
       if (source === 'v') clampNotice.v = `ติดล็อคความเร็ว ${f(s.vLockVal,1)} km/h`;
-      if (source === 'i') clampNotice.i = `คงความเร็วไม่เกิน ${f(s.vLockVal,1)} km/h`;
+      if (source === 'i' && !clampNotice.i) clampNotice.i = `คงความเร็วไม่เกิน ${f(s.vLockVal,1)} km/h`;
     }
   }
 }
@@ -1804,8 +1851,14 @@ function syncRatioSliderBounds(val){
   if ($('fsI')){ $('fsI').min = curMin; $('fsI').max = curMax; }
 }
 
+let tiDirty = false;
 function commitFreeRatioInput(){
   const inp = $('ti');
+  if (!tiDirty){
+    inp.value = f(s.i, 2);
+    return;
+  }
+  tiDirty = false;
   const val = parseFreeRatio(inp.value);
   if (!isFinite(val) || val <= 0){
     inp.value = f(s.i, 2);
@@ -1822,11 +1875,12 @@ function commitFreeRatioInput(){
   render('i');
 }
 
+$('ti').addEventListener('input', () => { tiDirty = true; });
 $('ti').addEventListener('keydown', e => {
   if (e.key === 'Enter'){ e.preventDefault(); commitFreeRatioInput(); $('ti').blur(); }
-  else if (e.key === 'Escape'){ $('ti').value = f(s.i, 2); $('ti').blur(); }
+  else if (e.key === 'Escape'){ tiDirty = false; $('ti').value = f(s.i, 2); $('ti').blur(); }
 });
-$('ti').addEventListener('focus', () => $('ti').select());
+$('ti').addEventListener('focus', () => { tiDirty = false; $('ti').select(); });
 $('ti').addEventListener('blur', commitFreeRatioInput);
 
 // Vehicle parameters modal inputs
@@ -1840,7 +1894,12 @@ paramMap.forEach(([id, key]) => {
   $(id).addEventListener('input', () => {
     const val = parseFloat($(id).value);
     const valid = key === 'droop' ? (isFinite(val) && val >= 0 && val <= 20) : (isFinite(val) && val > 0);
-    if (valid){ C[key] = val; render('p'); }
+    if (valid){
+      C[key] = val;
+      if (s.rpmLock && s.rpmLimit < C.ncl) s.rpmLimit = C.ncl;
+      enforceRpmLock('p');
+      render('p');
+    }
   });
 });
 $('btnResetParams').onclick = () => {
@@ -1934,9 +1993,11 @@ $('modalChartMode').querySelectorAll('button').forEach(b => b.onclick = () => {
 
 ['mcI','mcN','mcV','mcT'].forEach(id => $(id).addEventListener('pointerdown', startDrag));
 $('mcI').addEventListener('input', e => {
+  if (s.iLock) return;
   const ni = +e.target.value;
-  if (lockMode() === 'v'){ const v = vms(s); s.i = ni; s.N = v * ni / kVel(); enforceRpmLock('i'); }
-  else s.i = ni;
+  s.i = ni;
+  if (s.vLock) s.N = (s.vLockVal / 3.6) * ni / kVel();
+  enforceRpmLock('i');
   render('i');
 });
 $('mcN').addEventListener('input', e => { s.N = +e.target.value; enforceRpmLock('N'); render('N'); });
@@ -1983,9 +2044,11 @@ function renderAdvisorModal(R, byI, byV, Ncap){
         ${byI.iMinClimb ? `<li><b>แนวทางแก้:</b> เพิ่มอัตราทดเป็น <b>i ≥ ${f(byI.iMinClimb,2)}</b> เพื่อให้แรงขับชนะแรงต้าน</li>` : ''}
       </ul>`;
   } else {
-    const whyTxt = byI.limitedBy === 'rpm'
-      ? `ชน <b>เพดานรอบ ${f(Ncap,0)} rpm</b> ก่อน (ที่ความเร็วสูงสุดยังมีแรงขับเหลืออีก <b>+${f(byI.spareAtMax,0)} N</b>)`
-      : `ชน <b>ขีดจำกัดแรงบิดเครื่อง</b> ที่รอบ <b>${f(byI.nHi,0)} rpm</b> (แรงขับลดลงมาเท่ากับแรงต้านก่อนถึงเพดานรอบ)`;
+    const whyTxt = byI.govDrooped
+      ? `ติด <b>Governor Droop (${f(C.droop,0)}%)</b> จากเพดาน ${f(Ncap,0)} rpm → รอบดรอปลงมาอยู่ที่ <b>${f(byI.nHi,0)} rpm</b> (แรงบิดเต็มยังเหลือ +${f(byI.spareAtMax,0)} N แต่ Governor หรี่ลิ้นลงแล้ว; ทางราบเบาวิ่งได้ถึง ~${f(byI.vWotMax,1)} km/h)`
+      : (byI.limitedBy === 'rpm'
+          ? `ชน <b>เพดานรอบ ${f(Ncap,0)} rpm</b> ก่อน (ที่ความเร็วสูงสุดยังมีแรงขับเหลืออีก <b>+${f(byI.spareAtMax,0)} N</b>)`
+          : `ชน <b>ขีดจำกัดแรงบิดเครื่อง</b> ที่รอบ <b>${f(byI.nHi,0)} rpm</b> (แรงขับลดลงมาเท่ากับแรงต้านก่อนถึงเพดานรอบ)`);
     box1Html = `
       <h3><span>เมื่อใช้เกียร์ <span class="q q-i">i = ${f(s.i,2)}</span></span><span class="badge ok">วิ่งได้ ≤ ${f(byI.vMax,1)} km/h</span></h3>
       <ul>
@@ -2012,7 +2075,9 @@ function renderAdvisorModal(R, byI, byV, Ncap){
       </ul>`;
   } else {
     const minWhy = byV.iMinReason === 'torque' ? `ต่ำกว่านี้กำลังเครื่องไม่พอชนะแรงต้าน` : `ต่ำกว่านี้รอบเครื่องตกต่ำกว่าคลัตช์จับ (${C.ncl} rpm)`;
-    const maxWhy = byV.iMaxReason === 'rpm' ? `สูงกว่านี้รอบเครื่องทะลุเพดาน ${f(Ncap,0)} rpm` : `สูงกว่านี้รอบเครื่องสูงเกินจนแรงบิดตกไม่พอ`;
+    const maxWhy = byV.iMaxReason === 'gov_droop'
+      ? `สูงกว่านี้เข้าเขต Governor Droop (รอบใกล้ ${f(Ncap,0)} rpm แล้ว Governor หรี่ลิ้นจนแรงไม่พอ)`
+      : (byV.iMaxReason === 'rpm' ? `สูงกว่านี้รอบเครื่องทะลุเพดาน ${f(Ncap,0)} rpm` : `สูงกว่านี้รอบเครื่องสูงเกินจนแรงบิดตกไม่พอ`);
     box2Html = `
       <h3><span>เมื่อต้องการวิ่ง <span class="q q-v">v = ${f(R.vk,1)} km/h</span></span><span class="badge ok">i = ${f(byV.iMin,2)}–${f(byV.iMax,2)}</span></h3>
       <ul>
@@ -2046,7 +2111,9 @@ function renderAdvisorModal(R, byI, byV, Ncap){
 
     const limCol = !sol.feasible
       ? 'แรงบิดไม่พอ'
-      : (sol.limitedBy === 'rpm' ? `ติดรอบ ${f(Ncap,0)} (+${f(sol.spareAtMax,0)} N)` : `แรงบิดหมด @${f(sol.nHi,0)} rpm`);
+      : (sol.govDrooped
+          ? `Gov Droop @${f(sol.nHi,0)} (ล็อค ${f(Ncap,0)})`
+          : (sol.limitedBy === 'rpm' ? `ติดรอบ ${f(Ncap,0)} (+${f(sol.spareAtMax,0)} N)` : `แรงบิดหมด @${f(sol.nHi,0)} rpm`));
 
     tblRows += `<tr class="${isCur ? 'active-row' : ''}">
       <td><b class="num" style="color:var(--ink);font-size:13.5px">${f(item.r, dec)}</b> <span style="font-size:11.5px;color:var(--ink-muted-48)">${item.lbl}</span></td>
@@ -2209,7 +2276,18 @@ function refreshOpenModal(){
 }
 
 /* ===================== FORMAL PSU GEAR CALCULATION REPORT GENERATOR ===================== */
-const PSU_MEMBERS = [];  // รายชื่อสมาชิกไม่ได้เผยแพร่ในฉบับออนไลน์
+const PSU_MEMBERS = [
+  '1. นายศุภวัฒน์ ภัทรกมลสุขกุล (6710110416)',
+  '2. น.ส.วรรณวิษา ไชยถาวร (6710110374)',
+  '3. นายกันตพงศ์ วิเศษโชค (6710110020)',
+  '4. นายพิชญุตม์ เพ็ชรมาลัย (6710110621)',
+  '5. นายจักรวุฒิ อาตยะพันธุ์ (6710110052)',
+  '6. นายชานนท์ สงเสน (6710110087)',
+  '7. นายธาดาพงศ์ ไชยพูล (6710110190)',
+  '8. นายทรงธรรม แสงกัน (6710110571)',
+  '9. นายกันตพิชญ์ ทรงทรัพย์สุขดี (6710110534)',
+  '10. น.ส.อพัชชา ชูสิทธิ์ (6710110483)'
+];
 
 function renderReportChartImage(kind, R, byI, byV, Ncap){
   const cv = document.createElement('canvas');
@@ -2303,7 +2381,7 @@ function renderReportModal(R, byI, byV, Ncap){
   o += `<div class="subt">รถ G7 กลุ่ม 7 วิชา 215-311 · เครื่องยนต์ Honda GP160H<br>`
      + `รอบเครื่อง ${mInl(MM.r(mv('N'), MM.o('='), mn(N, 0)))} rpm · อัตราทด ${mInl(MM.r(mv('i'), MM.o('='), mn(i, 2)))}`
      + `<div class="date">พิมพ์เมื่อ ${nowStr}</div></div>`;
-  if (showMembers && PSU_MEMBERS.length){
+  if (showMembers){
     o += `<div class="members"><b>คณะผู้จัดทำ กลุ่มที่ 7</b><div class="mgrid">${PSU_MEMBERS.map(m => `<div>${m}</div>`).join('')}</div></div>`;
   }
 
@@ -2435,13 +2513,15 @@ function pctSpan(lo, hi, min, max){
 }
 
 function renderSliderZones(R, byI, byV, Ncap){
-  // 1. i slider (dynamic bounds for free ratio entry)
+  // 1. i slider (dynamic bounds for free ratio entry + N+v lock floor)
   const iMinS = parseFloat(si.min) || 1;
   const iMaxS = parseFloat(si.max) || 30;
+  const iFloor = lockedIFloor();
   let zI = '';
   if (byV.mode === 'start'){
-    if (byV.feasible && byV.iMin <= iMaxS){
-      const sp = pctSpan(byV.iMin, iMaxS, iMinS, iMaxS);
+    const startLo = Math.max(byV.iMin, iFloor);
+    if (byV.feasible && startLo <= iMaxS){
+      const sp = pctSpan(startLo, iMaxS, iMinS, iMaxS);
       zI += `<div class="r-zone ok" style="left:${sp.left}%;width:${Math.max(2, sp.width)}%"></div>`;
     } else {
       zI += `<div class="r-zone bad" style="left:0%;width:100%"></div>`;
@@ -2451,12 +2531,21 @@ function renderSliderZones(R, byI, byV, Ncap){
       const lk = pctSpan(byV.iMaxRpm, iMaxS, iMinS, iMaxS);
       zI += `<div class="r-zone lock" style="left:${lk.left}%;width:${lk.width}%"></div>`;
     }
-    if (byV.iMax >= iMinS && byV.iMin <= iMaxS){
-      const sp = pctSpan(byV.iMin, byV.iMax, iMinS, iMaxS);
+    const okLo = Math.max(byV.iMin, iFloor);
+    if (byV.iMax >= Math.max(iMinS, okLo) && okLo <= iMaxS){
+      const sp = pctSpan(okLo, byV.iMax, iMinS, iMaxS);
       zI += `<div class="r-zone ok" style="left:${sp.left}%;width:${Math.max(2, sp.width)}%"></div>`;
     }
   } else {
     zI += `<div class="r-zone bad" style="left:0%;width:100%"></div>`;
+  }
+  if (iFloor > iMinS){
+    const fl = pctSpan(iMinS, Math.min(iFloor, iMaxS), iMinS, iMaxS);
+    zI += `<div class="r-zone lock" style="left:${fl.left}%;width:${fl.width}%"></div>`;
+    if (iFloor <= iMaxS){
+      const pFl = ((iFloor - iMinS) / (iMaxS - iMinS)) * 100;
+      zI += `<div class="r-tick" style="left:${pFl}%;background:#0066cc" title="ขั้นต่ำจากล็อค N+v: i ≥ ${f(iFloor,2)}"></div>`;
+    }
   }
   $('zonesI').innerHTML = zI;
 
@@ -2467,6 +2556,10 @@ function renderSliderZones(R, byI, byV, Ncap){
   if (byI.feasible){
     const sp = pctSpan(byI.nLo, byI.nHi, 0, 5000);
     zN += `<div class="r-zone ok" style="left:${sp.left}%;width:${Math.max(2, sp.width)}%"></div>`;
+    if (byI.govDrooped && byI.nWotHi > byI.nHi + 5){
+      const sd = pctSpan(byI.nHi, byI.nWotHi, 0, 5000);
+      zN += `<div class="r-zone droop" style="left:${sd.left}%;width:${Math.max(1, sd.width)}%"></div>`;
+    }
   }
   if (s.rpmLock && s.rpmLimit < 5000){
     const pLk = (s.rpmLimit / 5000) * 100;
@@ -2490,6 +2583,13 @@ function renderSliderZones(R, byI, byV, Ncap){
       const sp = pctSpan(byI.vMin, hiV, 0, 45);
       zV += `<div class="r-zone ok" style="left:${sp.left}%;width:${Math.max(2, sp.width)}%"></div>`;
     }
+    if (byI.govDrooped && byI.vWotMax > byI.vMax + 0.05){
+      const hiDroop = s.vLock ? Math.min(byI.vWotMax, s.vLockVal) : byI.vWotMax;
+      if (hiDroop > byI.vMax + 0.02){
+        const sd = pctSpan(byI.vMax, hiDroop, 0, 45);
+        zV += `<div class="r-zone droop" style="left:${sd.left}%;width:${Math.max(1, sd.width)}%"></div>`;
+      }
+    }
   } else {
     zV += `<div class="r-zone bad" style="left:0%;width:100%"></div>`;
   }
@@ -2508,13 +2608,14 @@ function renderSliderZones(R, byI, byV, Ncap){
     ${pSlope < 100 ? `<div class="r-zone lock" style="left:${pSlope}%;width:${100 - pSlope}%"></div>` : ''}`;
 
   // Fixed single-line micro-status bars (zero layout shift, zero emojis)
+  const floorTag = iFloor > 0 ? `<span>ล็อค i ≥ ${f(iFloor,2)}</span>` : '';
   $('metaI').innerHTML = clampNotice.i
     ? `<span class="meta-clamp">${clampNotice.i}</span>`
     : (byV.mode === 'start'
-        ? (byV.feasible ? `<span class="meta-ok">ออกตัวใช้ i ≥ ${f(byV.iMin,2)}</span>` : `<span class="meta-bad">ออกตัวไม่ไหว</span>`)
+        ? (byV.feasible ? `<span class="meta-ok">ออกตัวใช้ i ≥ ${f(byV.iMin,2)}</span>${floorTag}` : `<span class="meta-bad">ออกตัวไม่ไหว</span>${floorTag}`)
         : (byV.feasible
-            ? `<span class="meta-ok">ช่วงใช้ได้ i = ${f(byV.iMin,2)} – ${f(byV.iMax,2)}</span>`
-            : `<span class="meta-bad">กำลังไม่พอ (ลด v ≤ ${f(byV.vMaxAnyGear,1)})</span>`));
+            ? `<span class="meta-ok">ช่วงใช้ได้ i = ${f(byV.iMin,2)} – ${f(byV.iMax,2)}</span>${floorTag}`
+            : `<span class="meta-bad">กำลังไม่พอ (ลด v ≤ ${f(byV.vMaxAnyGear,1)})</span>${floorTag}`));
 
   const droopSub = C.droop > 0 ? ` · โหลดเต็ม ~${f(Ncap * (1 - C.droop/100),0)}` : '';
   $('metaN').innerHTML = clampNotice.N
@@ -2553,6 +2654,8 @@ function render(src){
 
   $('ctlI').classList.toggle('is-pinned', s.iLock);
   si.disabled = s.iLock;
+  if ($('mcI')) $('mcI').disabled = s.iLock;
+  if ($('fsI')) $('fsI').disabled = s.iLock;
 
   const lockedCount = (s.iLock?1:0) + (s.rpmLock?1:0) + (s.vLock?1:0);
   $('btnUnlockAll').style.display = lockedCount >= 2 ? 'inline-block' : 'none';
@@ -2659,18 +2762,23 @@ function renderAdvisorCards(R, byI, byV, Ncap){
       </div>`;
   } else {
     const inRange = R.vk >= byI.vMin - 0.05 && R.vk <= byI.vMax + 0.05;
+    const inDroop = !inRange && byI.govDrooped && R.vk > byI.vMax + 0.05 && R.vk <= byI.vWotMax + 0.05;
     cI.className = 'adv-card';
-    const maxScale = Math.max(30, Math.ceil(Math.max(byI.vMax, R.vk, C.vlim) / 5) * 5);
+    const maxScale = Math.max(30, Math.ceil(Math.max(byI.vWotMax || byI.vMax, R.vk, C.vlim) / 5) * 5);
     const pLo = Math.min(100, (byI.vMin / maxScale) * 100);
     const pHi = Math.min(100, (byI.vMax / maxScale) * 100);
+    const pWot = Math.min(100, ((byI.vWotMax || byI.vMax) / maxScale) * 100);
     const pNow = Math.min(100, Math.max(0, (R.vk / maxScale) * 100));
     const pLim = Math.min(100, (C.vlim / maxScale) * 100);
-    const causeTxt = byI.limitedBy === 'torque' ? 'ติดแรงบิดเครื่อง' : `ติดรอบ ${f(Ncap,0)}`;
+    const causeTxt = byI.govDrooped ? `Gov Droop ${f(C.droop,0)}%` : (byI.limitedBy === 'torque' ? 'ติดแรงบิดเครื่อง' : `ติดรอบ ${f(Ncap,0)}`);
+    const badgeCls = inRange ? 'ok' : 'warn';
+    const badgeTxt = inRange ? 'ใช้งานได้' : (inDroop ? 'โซน Droop' : 'นอกช่วง');
+    const dotCls = inRange ? '' : (inDroop ? 'droop' : 'out');
 
     cI.innerHTML = `
       <div class="adv-head">
         <span class="adv-q">อัตราทด <strong>i = ${f(s.i,2)}</strong> · ความเร็วทำได้จริง</span>
-        <div class="adv-badges"><span class="badge ${inRange?'ok':'warn'}">${inRange ? 'ใช้งานได้' : 'นอกช่วง'}</span></div>
+        <div class="adv-badges"><span class="badge ${badgeCls}">${badgeTxt}</span></div>
       </div>
       <div class="adv-mid">
         <div class="adv-big">
@@ -2684,9 +2792,12 @@ function renderAdvisorCards(R, byI, byV, Ncap){
       <div class="gauge-row">
         <span class="gauge-lbl">0</span>
         <div class="gauge">
-          <div class="gauge-track"><div class="gauge-ok" style="left:${pLo}%;width:${Math.max(2,pHi-pLo)}%"></div></div>
+          <div class="gauge-track">
+            <div class="gauge-ok" style="left:${pLo}%;width:${Math.max(2,pHi-pLo)}%"></div>
+            ${byI.govDrooped && pWot > pHi + 0.3 ? `<div class="gauge-droop" style="left:${pHi}%;width:${pWot-pHi}%" title="โซน Governor Droop (${f(byI.vMax,1)}–${f(byI.vWotMax,1)} km/h)"></div>` : ''}
+          </div>
           <div class="gauge-vlim" style="left:${pLim}%" title="เกณฑ์ ${C.vlim} km/h"></div>
-          <div class="gauge-dot ${inRange?'':'out'}" style="left:${pNow}%"></div>
+          <div class="gauge-dot ${dotCls}" style="left:${pNow}%"></div>
         </div>
         <span class="gauge-lbl">${maxScale} km/h</span>
       </div>`;
@@ -2699,9 +2810,11 @@ function renderAdvisorCards(R, byI, byV, Ncap){
   if (byV.mode === 'start'){
     const ok = s.i >= byV.iMin;
     cV.className = 'adv-card' + (ok ? '' : ' bad');
-    const fixI = Math.min(30, +(byV.iMin * 1.1).toFixed(1));
-    const pLo = Math.min(100, Math.max(0, ((byV.iMin - 3) / 27) * 100));
-    const pNow = Math.min(100, Math.max(0, ((s.i - 3) / 27) * 100));
+    const fixI = Math.min(100, +(byV.iMin * 1.1).toFixed(1));
+    const minI = s.i < 3 ? 1 : 3;
+    const maxI = Math.max(30, Math.ceil(Math.max(byV.iMin + 2, s.i) / 5) * 5);
+    const pLo = Math.min(100, Math.max(0, ((byV.iMin - minI) / (maxI - minI)) * 100));
+    const pNow = Math.min(100, Math.max(0, ((s.i - minI) / (maxI - minI)) * 100));
     cV.innerHTML = `
       <div class="adv-head">
         <span class="adv-q">ออกตัวหยุดนิ่ง (<strong>v ≈ 0</strong>) · อัตราทดที่ต้องใช้</span>
@@ -2711,16 +2824,16 @@ function renderAdvisorCards(R, byI, byV, Ncap){
         <div class="adv-big" style="color:${ok?'var(--ink)':'var(--bad-ink)'}">i ≥ ${f(byV.iMin,2)}</div>
         <div class="adv-actions">
           <span class="cause-tag">คลัตช์ ${C.ncl} rpm</span>
-          ${!ok && fixI <= 30 ? `<button class="link-btn" onclick="event.stopPropagation();jumpToI(${fixI})">ปรับ i=${f(fixI,1)} ›</button>` : ''}
+          ${!ok && fixI <= 100 ? `<button class="link-btn" onclick="event.stopPropagation();jumpToI(${fixI})">ปรับ i=${f(fixI,1)} ›</button>` : ''}
         </div>
       </div>
       <div class="gauge-row">
-        <span class="gauge-lbl">i=3</span>
+        <span class="gauge-lbl">i=${minI}</span>
         <div class="gauge">
           <div class="gauge-track"><div class="gauge-ok" style="left:${pLo}%;width:${Math.max(0,100-pLo)}%"></div></div>
           <div class="gauge-dot ${ok?'':'out'}" style="left:${pNow}%"></div>
         </div>
-        <span class="gauge-lbl">30</span>
+        <span class="gauge-lbl">${maxI}</span>
       </div>`;
   } else if (!byV.feasible){
     cV.className = 'adv-card bad';
@@ -2744,18 +2857,23 @@ function renderAdvisorCards(R, byI, byV, Ncap){
       </div>`;
   } else {
     const inRange = s.i >= byV.iMin - 0.02 && s.i <= byV.iMax + 0.02;
+    const inDroop = !inRange && byV.govDrooped && s.i > byV.iMax + 0.02 && s.i <= byV.iMaxNoDroop + 0.02;
     cV.className = 'adv-card';
-    const maxI = Math.max(30, Math.ceil(byV.iMax / 5) * 5);
-    const pLo = Math.min(100, Math.max(0, ((byV.iMin - 3) / (maxI - 3)) * 100));
-    const pHi = Math.min(100, Math.max(0, ((byV.iMax - 3) / (maxI - 3)) * 100));
-    const pNow = Math.min(100, Math.max(0, ((s.i - 3) / (maxI - 3)) * 100));
-    const midI = Math.min(30, Math.max(3, +((byV.iMin + Math.min(30, byV.iMax)) / 2).toFixed(1)));
-    const tagTxt = s.i > byV.iMax ? 'เกินรอบ' : (s.i < byV.iMin ? 'ต่ำเกินช่วง' : (byV.iMaxReason === 'rpm' ? 'เพดานติดรอบ' : 'เพดานติดบิด'));
+    const minI = (s.i < 3 || byV.iMin < 3) ? 1 : 3;
+    const maxI = Math.max(30, Math.ceil(Math.max(byV.iMaxNoDroop || byV.iMax, s.i) / 5) * 5);
+    const pLo = Math.min(100, Math.max(0, ((byV.iMin - minI) / (maxI - minI)) * 100));
+    const pHi = Math.min(100, Math.max(0, ((byV.iMax - minI) / (maxI - minI)) * 100));
+    const pHiND = Math.min(100, Math.max(0, (((byV.iMaxNoDroop || byV.iMax) - minI) / (maxI - minI)) * 100));
+    const pNow = Math.min(100, Math.max(0, ((s.i - minI) / (maxI - minI)) * 100));
+    const midI = Math.min(100, Math.max(0.5, +((byV.iMin + byV.iMax) / 2).toFixed(1)));
+    const tagTxt = inDroop ? `Gov Droop ${f(C.droop,0)}%` : (s.i > byV.iMax ? 'เกินรอบ' : (s.i < byV.iMin ? 'ต่ำเกินช่วง' : (byV.iMaxReason === 'gov_droop' ? 'ติด Gov Droop' : (byV.iMaxReason === 'rpm' ? 'เพดานติดรอบ' : 'เพดานติดบิด'))));
+    const badgeTxt = inRange ? 'i ใช้ได้' : (inDroop ? 'โซน Droop' : (s.i > byV.iMax ? 'i สูงเกิน' : 'i ต่ำเกิน'));
+    const dotCls = inRange ? '' : (inDroop ? 'droop' : 'out');
 
     cV.innerHTML = `
       <div class="adv-head">
         <span class="adv-q">ความเร็ว <strong>v = ${f(R.vk,1)} km/h</strong> · ช่วงอัตราทด</span>
-        <div class="adv-badges"><span class="badge ${inRange?'ok':'warn'}">${inRange ? 'i ใช้ได้' : (s.i > byV.iMax ? 'i สูงเกิน' : 'i ต่ำเกิน')}</span></div>
+        <div class="adv-badges"><span class="badge ${inRange?'ok':'warn'}">${badgeTxt}</span></div>
       </div>
       <div class="adv-mid">
         <div class="adv-big">
@@ -2767,21 +2885,25 @@ function renderAdvisorCards(R, byI, byV, Ncap){
         </div>
       </div>
       <div class="gauge-row">
-        <span class="gauge-lbl">i=3</span>
+        <span class="gauge-lbl">i=${minI}</span>
         <div class="gauge">
-          <div class="gauge-track"><div class="gauge-ok" style="left:${pLo}%;width:${Math.max(2,pHi-pLo)}%"></div></div>
-          <div class="gauge-dot ${inRange?'':'out'}" style="left:${pNow}%"></div>
+          <div class="gauge-track">
+            <div class="gauge-ok" style="left:${pLo}%;width:${Math.max(2,pHi-pLo)}%"></div>
+            ${byV.govDrooped && pHiND > pHi + 0.3 ? `<div class="gauge-droop" style="left:${pHi}%;width:${pHiND-pHi}%" title="โซน Governor Droop"></div>` : ''}
+          </div>
+          <div class="gauge-dot ${dotCls}" style="left:${pNow}%"></div>
         </div>
         <span class="gauge-lbl">${maxI}</span>
       </div>`;
   }
 }
 
-window.jumpToI = ni => { startDrag(); s.i = Math.min(30, Math.max(3, ni)); enforceRpmLock('i'); render('i'); };
+window.jumpToI = ni => { startDrag(); s.i = Math.min(100, Math.max(0.5, ni)); syncRatioSliderBounds(s.i); enforceRpmLock('i'); render('i'); };
 window.jumpToIKeepV = ni => {
   startDrag();
   const v = vms(s);
-  s.i = Math.min(30, Math.max(3, ni));
+  s.i = Math.min(100, Math.max(0.5, ni));
+  syncRatioSliderBounds(s.i);
   s.N = v * s.i / kVel();
   enforceRpmLock('i');
   render('i');
@@ -2825,26 +2947,29 @@ function setupCanvas(cv){
 
 function renderActiveChart(R, byI, byV, Ncap){
   const leg = $('chartLegend');
+  const droopSw = C.droop > 0 ? `<span><span class="sw-box" style="background:rgba(245,158,11,.28);border:1px solid #d97706"></span>โซน Droop</span>` : '';
   if (chartView === 'iv'){
     drawIV($('cvIV'), R, byI, byV, Ncap);
     leg.innerHTML = `
-      <span><span class="sw-box" style="background:rgba(52,199,89,.22);border:1px solid #34c759"></span>ช่วงใช้งานได้</span>
+      <span><span class="sw-box" style="background:rgba(52,199,89,.22);border:1px solid #34c759"></span>ใช้งานได้</span>
+      ${droopSw}
       <span><span class="sw" style="background:#1d1d1f"></span>ติดรอบ</span>
-      <span><span class="sw" style="background:#ff9500"></span>ติดคลัตช์/แรงบิด</span>
+      <span><span class="sw" style="background:#ff9500"></span>คลัตช์/บิด</span>
       <span><span class="sw" style="background:#ff3b30"></span>เกณฑ์ ${C.vlim}</span>`;
   } else if (chartView === 'fv'){
     drawFV($('cvFV'), R, byI, Ncap);
     leg.innerHTML = `
       <span><span class="sw" style="background:#0066cc"></span>แรงขับ (i=${f(s.i,1)})</span>
-      <span><span class="sw" style="background:#a1a1a6;border-top:2px dashed #a1a1a6;height:0"></span>เดิม 3.62</span>
       <span><span class="sw" style="background:#ff9500"></span>แรงต้าน</span>
-      <span><span class="sw-box" style="background:rgba(52,199,89,.20);border:1px solid #34c759"></span>แรงพอ</span>`;
+      <span><span class="sw-box" style="background:rgba(52,199,89,.20);border:1px solid #34c759"></span>แรงพอ</span>
+      ${droopSw}`;
   } else {
     drawENG($('cvENG'), R, Ncap);
     leg.innerHTML = `
       <span><span class="sw" style="background:#0066cc"></span>แรงบิด T (N·m)</span>
       <span><span class="sw" style="background:#ff9500"></span>กำลัง P (kW)</span>
-      <span><span class="sw" style="background:#ff3b30"></span>แรงบิดที่ใช้จริง</span>`;
+      <span><span class="sw" style="background:#ff3b30"></span>บิดที่ใช้</span>
+      ${droopSw}`;
   }
 }
 
@@ -2917,7 +3042,7 @@ function drawFV(cv, R, byI, Ncap){
   ctx.textAlign = 'center'; ctx.fillStyle = isPr ? '#111111' : '#7a7a7a';
   ctx.fillText('ความเร็วรถ v (km/h)', (L + W - Rm) / 2, H - 4);
 
-  // Shaded feasible area
+  // Shaded feasible area (green) + Yellow Governor Droop Zone (between governed vMax and WOT Ncap)
   if (byI.feasible){
     ctx.fillStyle = 'rgba(52,199,89,.16)';
     ctx.beginPath();
@@ -2936,6 +3061,27 @@ function drawFV(cv, R, byI, Ncap){
       ctx.lineTo(X(Math.min(v, vmax)), Y(Math.min(F, fmax)));
     }
     ctx.closePath(); ctx.fill();
+
+    // Yellow Governor Droop Zone (WOT torque available, but mechanical Governor throttles down above byI.vMax)
+    if (byI.govDrooped && byI.nWotHi > byI.nHi + 1){
+      ctx.fillStyle = 'rgba(245,158,11,.24)';
+      ctx.beginPath();
+      const dSteps = 32;
+      for (let j = 0; j <= dSteps; j++){
+        const n = byI.nHi + (byI.nWotHi - byI.nHi) * (j / dSteps);
+        const v = 3.6 * k * n / s.i;
+        const F = Teng(n) * s.i * C.eta / C.r;
+        if (j === 0) ctx.moveTo(X(Math.min(v, vmax)), Y(Math.min(F, fmax)));
+        else ctx.lineTo(X(Math.min(v, vmax)), Y(Math.min(F, fmax)));
+      }
+      for (let j = dSteps; j >= 0; j--){
+        const n = byI.nHi + (byI.nWotHi - byI.nHi) * (j / dSteps);
+        const v = 3.6 * k * n / s.i;
+        const F = FreqAt(v / 3.6, s.th).total;
+        ctx.lineTo(X(Math.min(v, vmax)), Y(Math.min(F, fmax)));
+      }
+      ctx.closePath(); ctx.fill();
+    }
   }
 
   // Vertical reference dashed lines
@@ -2971,6 +3117,24 @@ function drawFV(cv, R, byI, Ncap){
     drawGearCurve(s.i, s.rpmLimit, N_RATED, 'rgba(0,102,204,.30)', 1.8, [4, 4]);
   }
   drawGearCurve(s.i, C.ncl, Ncap, '#0066cc', 2.4);
+
+  // Amber Governor Droop cut-off curve (shows Governor throttling from nFullLoad down to 0 at Ncap)
+  if ((C.droop || 0) > 0 && Ncap > C.ncl){
+    const nFull = Math.max(C.ncl, Ncap * (1 - C.droop / 100));
+    ctx.save();
+    ctx.strokeStyle = '#d97706'; ctx.lineWidth = 2.0; ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    let started = false;
+    for (let j = 0; j <= 30; j++){
+      const n = nFull + (Ncap - nFull) * (j / 30);
+      const v = 3.6 * k * n / s.i;
+      if (v > vmax) break;
+      const F = Tgov(n, Ncap) * s.i * C.eta / C.r;
+      if (!started){ ctx.moveTo(X(v), Y(Math.min(F, fmax))); started = true; }
+      else ctx.lineTo(X(v), Y(Math.min(F, fmax)));
+    }
+    ctx.stroke(); ctx.restore();
+  }
 
   // Required force curve
   ctx.strokeStyle = '#ff9500'; ctx.lineWidth = 2.2; ctx.beginPath();
@@ -3026,7 +3190,8 @@ function drawIV(cv, R, byI, byV, Ncap){
   if (W < 40 || H < 40) return;
   const L = 42, Rm = 16, T = 26, B = 32;
   const vmax = Math.max(30, Math.min(45, Math.ceil(Math.max(R.vk + 4, C.vlim + 10) / 5) * 5));
-  const iminAxis = 3, imaxAxis = 30;
+  const iminAxis = s.i < 3 ? 0 : 3;
+  const imaxAxis = Math.max(30, Math.ceil(Math.max(s.i + 2, 30) / 5) * 5);
   const X = v => L + (v / vmax) * (W - L - Rm);
   const Y = i => H - B - ((i - iminAxis) / (imaxAxis - iminAxis)) * (H - B - T);
   cv._ivBounds = { L, Rm, T, B, W, H, vmax, iminAxis, imaxAxis };
@@ -3046,7 +3211,8 @@ function drawIV(cv, R, byI, byV, Ncap){
     ctx.beginPath(); ctx.moveTo(X(v), T); ctx.lineTo(X(v), H - B); ctx.stroke();
     ctx.textAlign = 'center'; ctx.fillText(v, X(v), H - B + 14);
   }
-  for (let i = 5; i <= 30; i += 5){
+  const iStep = imaxAxis > 45 ? 10 : 5;
+  for (let i = Math.ceil(iminAxis / iStep) * iStep; i <= imaxAxis; i += iStep){
     ctx.beginPath(); ctx.moveTo(L, Y(i)); ctx.lineTo(W - Rm, Y(i)); ctx.stroke();
     ctx.textAlign = 'right'; ctx.fillText(i, L - 5, Y(i) + 4);
   }
@@ -3063,12 +3229,21 @@ function drawIV(cv, R, byI, byV, Ncap){
   for (let j = 0; j <= Npts; j++){
     const v = 0.4 + (vmax - 0.4) * (j / Npts);
     const sol = solveBySpeed(v, s.th, Ncap);
-    if (sol.feasible && sol.iMax >= iminAxis && sol.iMin <= imaxAxis){
-      pts.push({ v, iLo: Math.max(iminAxis, sol.iMin), iHi: Math.min(imaxAxis, sol.iMax), rawLo: sol.iMin, rawHi: sol.iMax });
+    if (sol.feasible && (sol.iMaxNoDroop || sol.iMax) >= iminAxis && sol.iMin <= imaxAxis){
+      pts.push({
+        v,
+        iLo: Math.max(iminAxis, sol.iMin),
+        iHi: Math.min(imaxAxis, sol.iMax),
+        iHiND: Math.min(imaxAxis, sol.iMaxNoDroop || sol.iMax),
+        rawLo: sol.iMin,
+        rawHi: sol.iMax,
+        rawHiND: sol.iMaxNoDroop || sol.iMax
+      });
     }
   }
 
   if (pts.length > 1){
+    // Green governed feasible band
     ctx.fillStyle = 'rgba(52,199,89,.15)';
     ctx.beginPath();
     pts.forEach((p, idx) => idx === 0 ? ctx.moveTo(X(p.v), Y(p.iHi)) : ctx.lineTo(X(p.v), Y(p.iHi)));
@@ -3076,12 +3251,22 @@ function drawIV(cv, R, byI, byV, Ncap){
     ctx.closePath();
     ctx.fill();
 
+    // Yellow Governor Droop band between governed iMax and un-drooped iMaxNoDroop
+    if ((C.droop || 0) > 0){
+      ctx.fillStyle = 'rgba(245,158,11,.26)';
+      ctx.beginPath();
+      pts.forEach((p, idx) => idx === 0 ? ctx.moveTo(X(p.v), Y(p.iHiND)) : ctx.lineTo(X(p.v), Y(p.iHiND)));
+      for (let j = pts.length - 1; j >= 0; j--) ctx.lineTo(X(pts[j].v), Y(pts[j].iHi));
+      ctx.closePath();
+      ctx.fill();
+    }
+
     ctx.strokeStyle = '#1d1d1f'; ctx.lineWidth = 1.8; ctx.beginPath();
     let started = false;
     pts.forEach(p => {
-      if (p.rawHi <= imaxAxis){
-        if (!started){ ctx.moveTo(X(p.v), Y(p.rawHi)); started = true; }
-        else ctx.lineTo(X(p.v), Y(p.rawHi));
+      if (p.rawHiND <= imaxAxis){
+        if (!started){ ctx.moveTo(X(p.v), Y(p.rawHiND)); started = true; }
+        else ctx.lineTo(X(p.v), Y(p.rawHiND));
       }
     });
     ctx.stroke();
@@ -3135,9 +3320,10 @@ function drawIV(cv, R, byI, byV, Ncap){
     });
   }
 
-  const isOk = R.Fav >= R.Freq && R.N >= C.ncl && R.N <= Ncap;
+  const isOk = byI.feasible && R.vk >= byI.vMin - 0.05 && R.vk <= byI.vMax + 0.05;
+  const isDroopPt = !isOk && byI.feasible && byI.govDrooped && R.vk > byI.vMax + 0.05 && R.vk <= byI.vWotMax + 0.05;
   const cx = X(Math.min(vmax, R.vk)), cy = yI;
-  ctx.fillStyle = isOk ? '#0066cc' : '#ff3b30';
+  ctx.fillStyle = isOk ? '#0066cc' : (isDroopPt ? '#d97706' : '#ff3b30');
   ctx.beginPath(); ctx.arc(cx, cy, 5.5, 0, Math.PI * 2); ctx.fill();
   ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke();
 
@@ -3189,6 +3375,11 @@ function drawENG(cv, R, Ncap){
   ctx.fillStyle = '#7a7a7a'; ctx.textAlign = 'center';
   ctx.fillText('คลัตช์ฟรี', (L + X(C.ncl)) / 2, T + 15);
 
+  if ((C.droop || 0) > 0 && Ncap > C.ncl && Ncap <= nMaxAxis){
+    const nFull = Math.max(C.ncl, Ncap * (1 - C.droop / 100));
+    ctx.fillStyle = 'rgba(245,158,11,.15)';
+    ctx.fillRect(X(nFull), T, X(Ncap) - X(nFull), H - B - T);
+  }
   if (s.rpmLock && s.rpmLimit < nMaxAxis){
     ctx.fillStyle = 'rgba(255,59,48,.05)';
     ctx.fillRect(X(s.rpmLimit), T, X(nMaxAxis) - X(s.rpmLimit), H - B - T);
@@ -3230,6 +3421,20 @@ function drawENG(cv, R, Ncap){
     n === C.ncl ? ctx.moveTo(X(n), Yp(Math.min(p, pMax))) : ctx.lineTo(X(n), Yp(Math.min(p, pMax)));
   }
   ctx.stroke();
+
+  // Amber Governor Droop torque drop-off line on GP160H chart
+  if ((C.droop || 0) > 0 && Ncap > C.ncl && Ncap <= nMaxAxis){
+    const nFull = Math.max(C.ncl, Ncap * (1 - C.droop / 100));
+    ctx.save();
+    ctx.strokeStyle = '#d97706'; ctx.lineWidth = 2.0; ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    for (let j = 0; j <= 20; j++){
+      const n = nFull + (Ncap - nFull) * (j / 20);
+      const t = Tgov(n, Ncap);
+      j === 0 ? ctx.moveTo(X(n), Yt(t)) : ctx.lineTo(X(n), Yt(t));
+    }
+    ctx.stroke(); ctx.restore();
+  }
 
   if (s.rpmLock && s.rpmLimit <= nMaxAxis){
     ctx.strokeStyle = '#ff3b30'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.3;
@@ -3920,9 +4125,11 @@ function drawENG(cv, R, Ncap){
     $('fsV').addEventListener('pointerdown', startDrag);
     $('fsT').addEventListener('pointerdown', startDrag);
     $('fsI').addEventListener('input', e => {
+      if (s.iLock) return;
       const ni = +e.target.value;
-      if (lockMode() === 'v'){ const v = vms(s); s.i = ni; s.N = v * ni / kVel(); enforceRpmLock('i'); }
-      else s.i = ni;
+      s.i = ni;
+      if (s.vLock) s.N = (s.vLockVal / 3.6) * ni / kVel();
+      enforceRpmLock('i');
       render('i');
     });
     $('fsN').addEventListener('input', e => { s.N = +e.target.value; enforceRpmLock('N'); render('N'); });
